@@ -257,3 +257,27 @@
  └── backups/          日/周/月/年 + trash + README.txt
  
 ```
+
+## 在 Desktop（Windows）上装完之后先看这一句
+
+```
+GET http://127.0.0.1:<端口>/dsh-acc/selfcheck
+```
+
+**`archived` 必须大于 0，`config.home` 必须是绝对路径。** 这两个字段是「装了」和「真的记住了」的分界线。
+
+### Desktop 与 CLI 的三条环境差异（2.0.3 已处理，留档备查）
+
+| 差异 | CLI 里 | Desktop 里 | 后果 |
+|---|---|---|---|
+| `DSH_HOME` / `HOME` | 有 | **都没有**（`DSH_HOME` 只在每次 shell 调用时注入） | 存储根会退化到 cwd |
+| cwd | 用户目录 | **profile 目录** | 相对路径会把记忆写进 `profiles/<name>/.dsh/acc` |
+| `process.execPath` | node | **Electron 主程序** | 子进程不设 `ELECTRON_RUN_AS_NODE=1` 就没有 Node 语义 |
+
+2.0.3 的处理：`home()` 用 `os.homedir()` 兜底；解码优先「按 zstd 帧魔数切分逐帧解」，
+子进程兜底带 `ELECTRON_RUN_AS_NODE=1`；归档失败不再静默，`selfcheck.archive` 里能看到
+`lastArchiveAt` / `decodeHow` / `lastError`。
+
+> 为什么会踩到：会话日志是「一次 flush 一帧」的 zstd 多帧拼接。整段一次解压只回到**第一帧**，
+> 而且**不报错**——看起来像「这个会话是空的」。`test.mjs` 里有一条断言专门盯这个：
+> 多帧 fixture 必须解出 3 行，尾部半帧要跳过而不是整体失败。

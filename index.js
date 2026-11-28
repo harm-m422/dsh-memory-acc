@@ -44,20 +44,44 @@ function accRoot() {
 }
 
 /**
- * Decode every zstd frame in a session log. Prefers the in-process stream (which
- * walks concatenated frames) and falls back to the zstd binary when this Node
- * build has no zstd support at all.
+ * Decode every zstd frame in a session log.
+ *
+ * Windows/Desktop 上踩过的坑（1.0.6 的现场报告）：会话日志是「一次 flush 一帧」，
+ * 整段一次解压只回到第一帧边界、而且**不报错**；Desktop 的 process.execPath 是
+ * Electron 主程序，不设 ELECTRON_RUN_AS_NODE 拿不到 node 语义；错误又被 catch 吞掉。
+ * 三件事叠起来就是「装好了、界面正常、归档永远为空」。
+ * 顺序：zstd CLI（非 Windows）→ 进程内逐帧 → 子进程流（带 ELECTRON_RUN_AS_NODE）。
  */
 function decodeLog(path) {
-  // Proven order: the zstd CLI walks every frame of a multi-frame append log.
-  // The in-process stream is only a fallback, because a partial decode silently
-  // yields just the header event and looks like "the session was empty".
-  // Windows 通常没有 zstd 命令行：先试，缺了不报错，交给 node 流兜底
   let cli = { status: null, stdout: Buffer.alloc(0), stderr: '' }
   if (process.platform !== 'win32') {
     try { cli = spawnSync('zstd', ['-dc', path], { maxBuffer: 512 * 1024 * 1024 }) } catch { /* 没有就没有 */ }
   }
   if (cli.status === 0 && cli.stdout.length > 0) return { text: cli.stdout.toString('utf8'), how: 'zstd-cli' }
+
+  // 进程内逐帧：同步、无子进程、能跳过写了一半的尾帧。
+  if (typeof zlib.zstdDecompressSync === 'function') {
+    try {
+      const buffer = readFileSync(path)
+      const pieces = []
+      let start = -1
+      let decoded = 0
+      for (let i = 0; i + 3 < buffer.length; i += 1) {
+        if (buffer[i] === 0x28 && buffer[i + 1] === 0xb5 && buffer[i + 2] === 0x2f && buffer[i + 3] === 0xfd) {
+          if (start >= 0) {
+            try { pieces.push(zlib.zstdDecompressSync(buffer.subarray(start, i)).toString('utf8')); decoded += 1 } catch { /* torn frame */ }
+          }
+          start = i
+          i += 3
+        }
+      }
+      if (start >= 0) {
+        try { pieces.push(zlib.zstdDecompressSync(buffer.subarray(start)).toString('utf8')); decoded += 1 } catch { /* torn tail */ }
+      }
+      if (decoded > 0 && pieces.length > 0) return { text: pieces.join(''), how: 'frames' }
+    } catch { /* 落到子进程那条路 */ }
+  }
+
   if (typeof zlib.createZstdDecompress === 'function') {
     const child = spawnSync(process.execPath, ['-e', [
       'const fs=require("node:fs"),z=require("node:zlib");const out=[];',
@@ -65,12 +89,19 @@ function decodeLog(path) {
       '.on("data",c=>out.push(c))',
       '.on("end",()=>process.stdout.write(Buffer.concat(out)))',
       '.on("error",e=>{console.error(e.message);process.exit(1)})'
-    ].join(''), path], { maxBuffer: 512 * 1024 * 1024 })
+    ].join(''), path], {
+      maxBuffer: 512 * 1024 * 1024,
+      // Desktop 里 process.execPath 是 Electron；不设这个拿不到 Node 语义。
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    })
     if (child.status === 0 && child.stdout.length > 0) return { text: child.stdout.toString('utf8'), how: 'node-stream' }
     throw new Error('decode failed: cli=' + String(cli.stderr ?? '').slice(0, 120) + ' stream=' + String(child.stderr ?? '').slice(0, 120))
   }
   throw new Error('cannot decode session log: no zstd available')
 }
+
+/** 归档尝试的可见状态：selfcheck 里能直接看到「上次成功是什么时候、走的哪条解码路」。 */
+const sweepState = { at: '', decodeHow: '', error: '' }
 
 /** Every image attachment id in a message, in order. */
 function imageIds(message) {
@@ -2122,6 +2153,7 @@ function applyInner(ctx) {
           last[one.session] = one.mtime
           try {
             const decoded = decodeLog(one.log)
+            sweepState.decodeHow = decoded.how
             const events = []
             for (const line of decoded.text.split('\n')) {
               if (line.trim().length === 0) continue
@@ -2135,7 +2167,13 @@ function applyInner(ctx) {
             mkdirSync(outDir, { recursive: true })
             applyImageTexts(records, [])
             writeFileSync(join(outDir, 'conversation.jsonl'), records.map(function (r) { return JSON.stringify(r) }).join('\n') + '\n', { mode: 0o600 })
-          } catch { /* 下次再试 */ }
+            sweepState.at = new Date().toISOString()
+            sweepState.error = ''
+          } catch (error) {
+            // 不许再静默：失败要能被 selfcheck 和日志看见，否则「装了但没记」没人查得出来。
+            sweepState.error = String(error?.message ?? error).slice(0, 300)
+            try { ctx.logger?.warn?.('dsh-memory-acc: archive failed', { session: one.session, error: sweepState.error }) } catch { /* 没有 logger 就算了 */ }
+          }
         }
       } finally { busy = false }
     }
@@ -2186,6 +2224,7 @@ function applyInner(ctx) {
           report.config.rootExists = existsSync(root)
           const sessions = archivedSessions(1000)
           report.archived = sessions.length
+          report.archive = { lastArchiveAt: sweepState.at, decodeHow: sweepState.decodeHow, lastError: sweepState.error }
           const newest = sessions[0]
           if (newest !== undefined) {
             if (newest.plain || newest.sealed) {
@@ -2363,3 +2402,5 @@ export function apply(ctx) {
   }
 }
 
+/** 给测试用的钩子：不经过 ctx 也能验解码与路径解析。 */
+export const __test = { decodeLog, home, accRoot }
